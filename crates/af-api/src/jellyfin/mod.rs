@@ -4,6 +4,8 @@ mod library;
 pub mod models;
 mod stream;
 
+pub use stream::{cover_art_url, stream_url};
+
 use reqwest::Client;
 use crate::error::ApiError;
 

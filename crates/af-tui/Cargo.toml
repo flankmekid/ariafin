@@ -14,3 +14,12 @@ tokio     = { workspace = true }
 futures   = { workspace = true }
 anyhow    = { workspace = true }
 tracing   = { workspace = true }
+fastrand  = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+dirs       = { workspace = true }
+ratatui-image = { workspace = true }
+image         = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+souvlaki = { workspace = true }

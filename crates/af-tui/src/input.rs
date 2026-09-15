@@ -1,72 +1,62 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers};
 
-/// Top-level actions dispatched from key presses.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A key press after mapping. Printable characters stay `CharInput` so text
+/// fields receive them verbatim; each context decides what they mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Quit,
     TabNext,
     TabPrev,
-    TabGoto(usize),
     ScrollDown,
     ScrollUp,
     ScrollPageDown,
     ScrollPageUp,
+    Top,
+    Bottom,
     Enter,
     Back,
-    TogglePause,
-    NextTrack,
-    PrevTrack,
-    VolumeUp,
-    VolumeDown,
-    SeekForward,
-    SeekBackward,
-    ToggleShuffle,
-    CycleRepeat,
-    SearchOpen,
-    HelpOpen,
-    CharInput(char),
     Backspace,
+    Left,
+    Right,
+    CharInput(char),
     None,
 }
 
-pub fn map_key(key: KeyEvent) -> Action {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-
-    match key.code {
-        KeyCode::Char('q') | KeyCode::Char('Q') => Action::Quit,
+pub fn map_key(code: KeyCode, mods: KeyModifiers) -> Action {
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    match code {
         KeyCode::Char('c') if ctrl => Action::Quit,
-
-        // Tab navigation
-        KeyCode::Tab => Action::TabNext,
-        KeyCode::BackTab => Action::TabPrev,
-        KeyCode::Char('1') => Action::TabGoto(0),
-        KeyCode::Char('2') => Action::TabGoto(1),
-        KeyCode::Char('3') => Action::TabGoto(2),
-        KeyCode::Char('4') => Action::TabGoto(3),
-        KeyCode::Char('5') => Action::TabGoto(4),
-        KeyCode::Char('6') => Action::TabGoto(5),
-        KeyCode::Char('7') => Action::TabGoto(6),
-
-        // List navigation
-        KeyCode::Char('j') | KeyCode::Down  => Action::ScrollDown,
-        KeyCode::Char('k') | KeyCode::Up    => Action::ScrollUp,
         KeyCode::Char('d') if ctrl => Action::ScrollPageDown,
         KeyCode::Char('u') if ctrl => Action::ScrollPageUp,
-        KeyCode::PageDown => Action::ScrollPageDown,
-        KeyCode::PageUp   => Action::ScrollPageUp,
-        KeyCode::Enter    => Action::Enter,
-        KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc | KeyCode::Backspace => Action::Back,
 
-        // Playback
-        KeyCode::Char(' ') => Action::TogglePause,
-        KeyCode::Char('n') => Action::NextTrack,
-        KeyCode::Char('p') => Action::PrevTrack,
-        KeyCode::Char('=') | KeyCode::Char('+') => Action::VolumeUp,
-        KeyCode::Char('-') => Action::VolumeDown,
-        KeyCode::Char('l') | KeyCode::Right => Action::SeekForward,
-        KeyCode::Char('s') => Action::ToggleShuffle,
-        KeyCode::Char('r') => Action::CycleRepeat,
+        KeyCode::Tab       => Action::TabNext,
+        KeyCode::BackTab   => Action::TabPrev,
+        KeyCode::Down      => Action::ScrollDown,
+        KeyCode::Up        => Action::ScrollUp,
+        KeyCode::Right     => Action::Right,
+        KeyCode::Left      => Action::Left,
+        KeyCode::PageDown  => Action::ScrollPageDown,
+        KeyCode::PageUp    => Action::ScrollPageUp,
+        KeyCode::Home      => Action::Top,
+        KeyCode::End       => Action::Bottom,
+        KeyCode::Enter     => Action::Enter,
+        KeyCode::Esc       => Action::Back,
+        KeyCode::Backspace => Action::Backspace,
 
+        KeyCode::Char(c) if !ctrl => Action::CharInput(c),
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_ctrl_combos_before_characters() {
+        assert_eq!(map_key(KeyCode::Char('c'), KeyModifiers::CONTROL), Action::Quit);
+        assert_eq!(map_key(KeyCode::Char('c'), KeyModifiers::NONE), Action::CharInput('c'));
+        assert_eq!(map_key(KeyCode::Char('G'), KeyModifiers::SHIFT), Action::CharInput('G'));
+        assert_eq!(map_key(KeyCode::Home, KeyModifiers::NONE), Action::Top);
     }
 }

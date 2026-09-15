@@ -187,12 +187,14 @@ mod tests {
                 show_album_art: true,
                 show_visualizer: false,
                 visualizer_bars: 32,
+                ..UiConfig::default()
             },
             playback: PlaybackConfig {
                 default_volume: 50,
                 gapless: false,
                 crossfade_duration_ms: 2000,
                 max_bitrate_kbps: Some(320),
+                ..PlaybackConfig::default()
             },
         }
     }

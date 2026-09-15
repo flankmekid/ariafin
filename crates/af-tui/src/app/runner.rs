@@ -6,7 +6,8 @@ use crossterm::{
 };
 use futures::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::{io, time::Duration};
+use ratatui_image::picker::Picker;
+use std::{io, path::PathBuf, time::Duration};
 use tokio::sync::mpsc;
 
 use af_core::{
@@ -17,15 +18,22 @@ use af_core::{
 };
 use af_api::{JellyfinClient, MusicServer};
 
-use super::{App, events::map_key, render::draw};
+use crate::cover::CoverCache;
+use crate::input::map_key;
+use crate::media::{MediaControls, MediaEvent};
+use super::{render::draw, App};
+
+/// Width requested for cover art; large enough for a sharp picture in kitty.
+const COVER_SIZE: u32 = 600;
 
 // ── Main run loop ─────────────────────────────────────────────────────────────
 
 pub async fn run(config: Config) -> Result<()> {
-    let (cmd_tx, cmd_rx)   = mpsc::channel::<UiCommand>(32);
-    let (bg_tx, mut bg_rx) = mpsc::channel::<BgEvent>(64);
-    let (pb_tx, pb_rx)     = mpsc::channel::<PlaybackCommand>(32);
+    let (cmd_tx, cmd_rx)         = mpsc::channel::<UiCommand>(32);
+    let (bg_tx, mut bg_rx)       = mpsc::channel::<BgEvent>(64);
+    let (pb_tx, pb_rx)           = mpsc::channel::<PlaybackCommand>(32);
     let (audio_tx, mut audio_rx) = mpsc::channel::<AudioEvent>(64);
+    let (media_tx, mut media_rx) = mpsc::channel::<MediaEvent>(16);
 
     tokio::spawn(background_worker(cmd_rx, bg_tx));
     if let Err(e) = af_audio::spawn(pb_rx, audio_tx) {
@@ -64,12 +72,24 @@ pub async fn run(config: Config) -> Result<()> {
         }
     }
 
+    let media = MediaControls::new(media_tx);
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
-    let result = run_loop(&mut terminal, config, cmd_tx, &mut bg_rx, pb_tx, &mut audio_rx).await;
+    // Ask the terminal about image support before the event stream starts
+    // reading stdin, or it would swallow the reply.
+    let picker = Picker::from_query_stdio().unwrap_or_else(|e| {
+        tracing::warn!("terminal image query failed: {e:?}");
+        Picker::from_fontsize((10, 20))
+    });
+
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+    let covers = CoverCache::new(picker);
+    let app = App::new(config, cmd_tx, pb_tx, covers, media);
+
+    let result = run_loop(&mut terminal, app, &mut bg_rx, &mut audio_rx, &mut media_rx).await;
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -78,23 +98,24 @@ pub async fn run(config: Config) -> Result<()> {
 }
 
 async fn run_loop(
-    terminal:  &mut Terminal<CrosstermBackend<io::Stdout>>,
-    config:    Config,
-    cmd_tx:    mpsc::Sender<UiCommand>,
-    bg_rx:     &mut mpsc::Receiver<BgEvent>,
-    pb_tx:     mpsc::Sender<PlaybackCommand>,
-    audio_rx:  &mut mpsc::Receiver<AudioEvent>,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    mut app:  App,
+    bg_rx:    &mut mpsc::Receiver<BgEvent>,
+    audio_rx: &mut mpsc::Receiver<AudioEvent>,
+    media_rx: &mut mpsc::Receiver<MediaEvent>,
 ) -> Result<()> {
-    let mut app    = App::new(config, cmd_tx, pb_tx);
     let mut events = EventStream::new();
 
-    // Apply persisted volume to audio engine and trigger load for startup tab.
+    // Apply persisted playback settings and trigger the startup tab's load.
     let v = app.playback.volume;
     let _ = app.pb_tx.send(PlaybackCommand::SetVolume(v)).await;
+    app.apply_transition().await;
     app.trigger_tab_load().await;
 
-    loop {
-        terminal.draw(|frame| draw(frame, &mut app))?;
+    let result = loop {
+        if let Err(e) = terminal.draw(|frame| draw(frame, &mut app)) {
+            break Err(e.into());
+        }
 
         tokio::select! {
             biased;
@@ -102,21 +123,25 @@ async fn run_loop(
             maybe_ev = events.next() => {
                 match maybe_ev {
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        let action = map_key(key.code, key.modifiers);
-                        if app.handle(action).await { break; }
+                        if app.handle(map_key(key.code, key.modifiers)).await { break Ok(()); }
                     }
-                    Some(Err(e)) => return Err(e.into()),
+                    Some(Err(e)) => break Err(e.into()),
                     _ => {}
                 }
             }
 
-            Some(event) = bg_rx.recv()    => { app.handle_bg_event(event);   }
-            Some(event) = audio_rx.recv() => { app.handle_audio_event(event); }
+            Some(event) = bg_rx.recv()    => app.handle_bg_event(event).await,
+            Some(event) = audio_rx.recv() => app.handle_audio_event(event).await,
+            Some(event) = media_rx.recv() => {
+                if app.handle_media_event(event).await { break Ok(()); }
+            }
 
-            _ = tokio::time::sleep(Duration::from_millis(100)) => { app.tick(); }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => app.tick(),
         }
-    }
-    Ok(())
+    };
+
+    app.on_exit();
+    result
 }
 
 // ── Background worker ─────────────────────────────────────────────────────────
@@ -159,19 +184,18 @@ async fn handle_command(cmd: UiCommand, tx: mpsc::Sender<BgEvent>) {
                     return;
                 }
             };
-            let auth   = AuthToken { token, user_id };
+            let auth = AuthToken { token, user_id };
             let _ = tx.send(BgEvent::SyncStarted).await;
             perform_sync(client, auth, server_name, tx).await;
         }
 
         UiCommand::LoadFromCache { server_name } => {
-            let sn  = server_name.clone();
-            let tx2 = tx.clone();
+            let sn = server_name.clone();
             match tokio::task::spawn_blocking(move || load_from_cache(&sn)).await {
                 Ok(Ok((artists, albums, tracks))) => {
-                    let _ = tx2.send(BgEvent::ArtistsLoaded(artists)).await;
-                    let _ = tx2.send(BgEvent::AlbumsLoaded(albums)).await;
-                    let _ = tx2.send(BgEvent::TracksLoaded(tracks)).await;
+                    let _ = tx.send(BgEvent::ArtistsLoaded(artists)).await;
+                    let _ = tx.send(BgEvent::AlbumsLoaded(albums)).await;
+                    let _ = tx.send(BgEvent::TracksLoaded(tracks)).await;
                 }
                 Ok(Err(e)) => tracing::warn!("cache load: {e}"),
                 Err(e)     => tracing::warn!("cache task: {e}"),
@@ -179,43 +203,31 @@ async fn handle_command(cmd: UiCommand, tx: mpsc::Sender<BgEvent>) {
         }
 
         UiCommand::ReportPlaybackStart { track_id, base_url, token, user_id } => {
-            let client = match JellyfinClient::new("", &base_url) {
-                Ok(c) => c,
-                Err(e) => { tracing::warn!("report start client init: {e}"); return; }
-            };
-            let auth   = AuthToken { token, user_id };
+            let Some(client) = client_for(&base_url) else { return };
+            let auth = AuthToken { token, user_id };
             if let Err(e) = client.report_playback_start(&auth, &track_id).await {
                 tracing::warn!("report start: {e}");
             }
         }
 
         UiCommand::ReportPlaybackStop { track_id, position_secs, base_url, token, user_id } => {
-            let client = match JellyfinClient::new("", &base_url) {
-                Ok(c) => c,
-                Err(e) => { tracing::warn!("report stop client init: {e}"); return; }
-            };
-            let auth   = AuthToken { token, user_id };
+            let Some(client) = client_for(&base_url) else { return };
+            let auth = AuthToken { token, user_id };
             if let Err(e) = client.report_playback_stop(&auth, &track_id, position_secs).await {
                 tracing::warn!("report stop: {e}");
             }
         }
 
         UiCommand::FetchLyrics { track_id, base_url, token, user_id } => {
-            let client = match JellyfinClient::new("", &base_url) {
-                Ok(c) => c,
-                Err(e) => { tracing::warn!("fetch lyrics client init: {e}"); return; }
-            };
+            let Some(client) = client_for(&base_url) else { return };
             let auth   = AuthToken { token, user_id };
             let lyrics = client.get_lyrics(&auth, &track_id).await.unwrap_or(None);
-            let _ = tx.send(BgEvent::LyricsLoaded(lyrics)).await;
+            let _ = tx.send(BgEvent::LyricsLoaded { track_id, lyrics }).await;
         }
 
         UiCommand::LoadPlaylists { base_url, token, user_id } => {
-            let client = match JellyfinClient::new("", &base_url) {
-                Ok(c) => c,
-                Err(e) => { tracing::warn!("load playlists client init: {e}"); return; }
-            };
-            let auth   = AuthToken { token, user_id };
+            let Some(client) = client_for(&base_url) else { return };
+            let auth = AuthToken { token, user_id };
             match client.get_playlists(&auth).await {
                 Ok(playlists) => { let _ = tx.send(BgEvent::PlaylistsLoaded(playlists)).await; }
                 Err(e)        => tracing::warn!("load playlists: {e}"),
@@ -223,11 +235,8 @@ async fn handle_command(cmd: UiCommand, tx: mpsc::Sender<BgEvent>) {
         }
 
         UiCommand::LoadPlaylistTracks { playlist_id, base_url, token, user_id } => {
-            let client = match JellyfinClient::new("", &base_url) {
-                Ok(c) => c,
-                Err(e) => { tracing::warn!("load playlist tracks client init: {e}"); return; }
-            };
-            let auth   = AuthToken { token, user_id };
+            let Some(client) = client_for(&base_url) else { return };
+            let auth = AuthToken { token, user_id };
             match client.get_playlist_tracks(&auth, &playlist_id).await {
                 Ok(tracks) => { let _ = tx.send(BgEvent::PlaylistTracksReady(tracks)).await; }
                 Err(e)     => tracing::warn!("load playlist tracks: {e}"),
@@ -235,22 +244,16 @@ async fn handle_command(cmd: UiCommand, tx: mpsc::Sender<BgEvent>) {
         }
 
         UiCommand::FetchHomeData { base_url, token, user_id } => {
-            let client = match JellyfinClient::new("", &base_url) {
-                Ok(c) => c,
-                Err(e) => { tracing::warn!("fetch home data client init: {e}"); return; }
-            };
-            let auth   = AuthToken { token, user_id };
+            let Some(client) = client_for(&base_url) else { return };
+            let auth = AuthToken { token, user_id };
             let recently_added  = client.get_recently_added(&auth, 10).await.unwrap_or_default();
             let recently_played = client.get_recently_played(&auth, 10).await.unwrap_or_default();
             let _ = tx.send(BgEvent::HomeDataLoaded { recently_added, recently_played }).await;
         }
 
         UiCommand::Search { query, base_url, token, user_id } => {
-            let client = match JellyfinClient::new("", &base_url) {
-                Ok(c) => c,
-                Err(e) => { tracing::warn!("search client init: {e}"); return; }
-            };
-            let auth   = AuthToken { token, user_id };
+            let Some(client) = client_for(&base_url) else { return };
+            let auth = AuthToken { token, user_id };
             match client.search(&auth, &query, 20).await {
                 Ok(results) => {
                     let _ = tx.send(BgEvent::SearchLoaded {
@@ -266,6 +269,67 @@ async fn handle_command(cmd: UiCommand, tx: mpsc::Sender<BgEvent>) {
                     }).await;
                 }
             }
+        }
+
+        UiCommand::SetFavorite { server_name, track_id, favorite, base_url, token, user_id } => {
+            let Some(client) = client_for(&base_url) else { return };
+            let auth = AuthToken { token, user_id };
+            match client.set_favorite(&auth, &track_id, favorite).await {
+                Ok(()) => {
+                    let id = track_id.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        af_core::cache::CacheDb::open(&server_name)?.set_track_favorite(&id, favorite)
+                    }).await;
+                    if let Ok(Err(e)) = result {
+                        tracing::warn!("cache favourite update: {e}");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("set favourite: {e}");
+                    let _ = tx.send(BgEvent::FavoriteFailed { track_id, favorite: !favorite }).await;
+                }
+            }
+        }
+
+        UiCommand::FetchCoverArt { item_id, base_url, token } => {
+            let Some(client) = client_for(&base_url) else { return };
+            let bytes = match client.fetch_cover_art(&token, &item_id, COVER_SIZE).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::warn!("cover art for {item_id}: {e}");
+                    None
+                }
+            };
+            let path = match &bytes {
+                Some(b) => save_cover(&item_id, b).await,
+                None    => None,
+            };
+            let _ = tx.send(BgEvent::CoverArtLoaded { item_id, bytes, path }).await;
+        }
+    }
+}
+
+fn client_for(base_url: &str) -> Option<JellyfinClient> {
+    JellyfinClient::new("", base_url)
+        .map_err(|e| tracing::warn!("client init: {e}"))
+        .ok()
+}
+
+/// Keep a copy on disk so the desktop's media widget can show it.
+async fn save_cover(item_id: &str, bytes: &[u8]) -> Option<PathBuf> {
+    let name: String = item_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if name.is_empty() { return None; }
+    let dir  = dirs::cache_dir()?.join("ariafin").join("covers");
+    let path = dir.join(format!("{name}.jpg"));
+    let result = async {
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(&path, bytes).await
+    }.await;
+    match result {
+        Ok(()) => Some(path),
+        Err(e) => {
+            tracing::warn!("saving cover {}: {e}", path.display());
+            None
         }
     }
 }
@@ -314,7 +378,7 @@ async fn perform_sync(
     };
 
     let sn = server_name.clone();
-    let (a2, al2, t2, tx2) = (artists.clone(), albums.clone(), tracks.clone(), tx.clone());
+    let (a2, al2, t2) = (artists.clone(), albums.clone(), tracks.clone());
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let db = af_core::cache::CacheDb::open(&sn)?;
         db.upsert_artists(&a2)?;
@@ -328,7 +392,7 @@ async fn perform_sync(
             let _ = tx.send(BgEvent::TracksLoaded(tracks)).await;
             let _ = tx.send(BgEvent::SyncComplete).await;
         }
-        Ok(Err(e)) => { let _ = tx2.send(BgEvent::SyncFailed(e.to_string())).await; }
-        Err(e)     => { let _ = tx2.send(BgEvent::SyncFailed(e.to_string())).await; }
+        Ok(Err(e)) => { let _ = tx.send(BgEvent::SyncFailed(e.to_string())).await; }
+        Err(e)     => { let _ = tx.send(BgEvent::SyncFailed(e.to_string())).await; }
     }
 }

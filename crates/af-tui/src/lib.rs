@@ -1,5 +1,9 @@
 mod app;
+mod cover;
+mod grouping;
 mod input;
+mod media;
+mod session;
 mod state;
 mod theme;
 mod widgets;

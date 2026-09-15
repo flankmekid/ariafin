@@ -1,14 +1,13 @@
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Clear, Paragraph},
     Frame,
 };
 use crate::theme::Theme;
 use crate::state::{LoginField, LoginModal};
 
-/// Render a centred overlay modal box.
+/// A centred overlay area.
 pub fn modal_area(frame_area: Rect, width_pct: u16, height_pct: u16) -> Rect {
     let vert = Layout::default()
         .direction(Direction::Vertical)
@@ -34,9 +33,7 @@ pub fn draw_login_modal(frame: &mut Frame, modal: &LoginModal) {
     let area = modal_area(frame.area(), 50, 60);
     frame.render_widget(Clear, area);
 
-    let outer = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Theme::accent())
+    let outer = Theme::block_focused()
         .title(Span::styled(" Add Server ", Theme::accent_bold()));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
@@ -64,7 +61,7 @@ pub fn draw_login_modal(frame: &mut Frame, modal: &LoginModal) {
     let hint = if modal.submitting {
         Span::styled(" Authenticating…", Theme::accent())
     } else if let Some(e) = &modal.error {
-        Span::styled(format!(" ✗ {e}"), Style::default().fg(Theme::ERROR))
+        Span::styled(format!(" ✗ {e}"), Theme::error())
     } else {
         Span::styled(" Tab next field  ·  Enter submit  ·  Esc cancel", Theme::muted())
     };
@@ -79,14 +76,11 @@ fn draw_field(
     focused: bool,
     masked: bool,
 ) {
-    let border_style = if focused { Theme::border_focused() } else { Theme::border() };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
+    let block = if focused { Theme::block_focused() } else { Theme::block() }
         .title(Span::styled(format!(" {label} "), if focused { Theme::accent() } else { Theme::muted() }));
 
     let display = if masked {
-        "•".repeat(value.len())
+        "•".repeat(value.chars().count())
     } else {
         value.to_string()
     };
@@ -98,9 +92,5 @@ fn draw_field(
         display
     };
 
-    let para = Paragraph::new(text)
-        .block(block)
-        .style(Theme::normal());
-
-    frame.render_widget(para, area);
+    frame.render_widget(Paragraph::new(text).block(block).style(Theme::normal()), area);
 }

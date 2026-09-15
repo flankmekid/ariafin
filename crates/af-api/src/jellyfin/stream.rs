@@ -2,6 +2,35 @@ use af_core::types::{AuthToken, CoverArtId, LyricsData, StreamUrl, TrackId};
 use crate::error::ApiError;
 use super::JellyfinClient;
 
+/// Universal stream URL for a track. Containers the decoder can't handle
+/// (opus, webm) are left out so the server transcodes them to MP3, which also
+/// happens whenever the source exceeds `max_bitrate_kbps`.
+pub fn stream_url(
+    base_url: &str,
+    token: &AuthToken,
+    id: &TrackId,
+    max_bitrate_kbps: Option<u32>,
+) -> String {
+    let bitrate = max_bitrate_kbps
+        .map(|k| k * 1000)
+        .unwrap_or(140_000_000); // 140 Mbps = essentially unlimited
+
+    format!(
+        "{}/Audio/{}/universal\
+         ?UserId={}&api_key={}\
+         &MaxStreamingBitrate={}\
+         &Container=flac,mp3,m4a|aac,m4a|alac,aac,wav,ogg|vorbis\
+         &TranscodingContainer=mp3&AudioCodec=mp3&TranscodingProtocol=http",
+        base_url, id.0, token.user_id, token.token, bitrate,
+    )
+}
+
+/// Primary image of an item (album or track), as JPEG. Authenticate with the
+/// `X-Emby-Authorization` header rather than putting the token in the URL.
+pub fn cover_art_url(base_url: &str, item_id: &str, size: u32) -> String {
+    format!("{base_url}/Items/{item_id}/Images/Primary?maxWidth={size}&quality=90&format=Jpg")
+}
+
 impl JellyfinClient {
     pub(crate) fn build_stream_url(
         &self,
@@ -9,21 +38,7 @@ impl JellyfinClient {
         id: &TrackId,
         max_bitrate_kbps: Option<u32>,
     ) -> StreamUrl {
-        let bitrate = max_bitrate_kbps
-            .map(|k| k * 1000)
-            .unwrap_or(140_000_000); // 140 Mbps = essentially unlimited
-
-        StreamUrl(format!(
-            "{}/Audio/{}/universal\
-             ?UserId={}&api_key={}\
-             &MaxStreamingBitrate={}\
-             &Container=opus,mp3,aac,m4a,flac,webma,webm,wav,ogg",
-            self.base_url,
-            id.0,
-            token.user_id,
-            token.token,
-            bitrate,
-        ))
+        StreamUrl(stream_url(&self.base_url, token, id, max_bitrate_kbps))
     }
 
     pub(crate) fn build_cover_art_url(
@@ -32,11 +47,24 @@ impl JellyfinClient {
         id: &CoverArtId,
         size: u32,
     ) -> String {
-        format!(
-            "{}/Items/{}/Images/Primary\
-             ?width={}&quality=90&api_key={}",
-            self.base_url, id.0, size, token.token,
-        )
+        format!("{}&api_key={}", cover_art_url(&self.base_url, &id.0, size), token.token)
+    }
+
+    /// Download an item's primary image; `None` when it has none.
+    pub async fn fetch_cover_art(
+        &self, token: &str, item_id: &str, size: u32,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        let resp = self
+            .client
+            .get(cover_art_url(&self.base_url, item_id, size))
+            .header("X-Emby-Authorization", self.auth_header(Some(token)))
+            .send()
+            .await?;
+        if resp.status() == 404 {
+            return Ok(None);
+        }
+        self.check_status(&resp)?;
+        Ok(Some(resp.bytes().await?.to_vec()))
     }
 
     pub(crate) async fn fetch_lyrics(

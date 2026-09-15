@@ -11,7 +11,7 @@ use super::{
 const ARTIST_FIELDS: &str =
     "SortName,ChildCount,PrimaryImageAspectRatio";
 const ALBUM_FIELDS: &str =
-    "SortName,ChildCount,AlbumArtist,AlbumArtistIds,ProductionYear,Genres,PrimaryImageAspectRatio";
+    "SortName,ChildCount,AlbumArtist,AlbumArtistIds,ProductionYear,Genres,DateCreated,PrimaryImageAspectRatio";
 const TRACK_FIELDS: &str =
     "SortName,RunTimeTicks,IndexNumber,ParentIndexNumber,AlbumArtist,\
      AlbumArtistIds,AlbumId,Album,BitRate,Container,UserData,PrimaryImageAspectRatio";
@@ -328,13 +328,17 @@ impl JellyfinClient {
         let mut tracks = Vec::new();
 
         for item in page.items {
-            // Jellyfin doesn't always return Type in search; infer from structure
-            if item.run_time_ticks.is_some() {
-                tracks.push(item_to_track(item));
-            } else if item.album_artist.is_some() || item.album_id.is_some() {
-                albums.push(item_to_album(item));
-            } else {
-                artists.push(item_to_artist(item));
+            match item.item_type.as_deref() {
+                Some("Audio")       => tracks.push(item_to_track(item)),
+                Some("MusicAlbum")  => albums.push(item_to_album(item)),
+                Some("MusicArtist") => artists.push(item_to_artist(item)),
+                Some(_)             => {}
+                // Servers that omit `Type`: infer it from the fields present.
+                None if item.run_time_ticks.is_some() => tracks.push(item_to_track(item)),
+                None if item.album_artist.is_some() || item.album_id.is_some() => {
+                    albums.push(item_to_album(item))
+                }
+                None => artists.push(item_to_artist(item)),
             }
         }
 
@@ -375,6 +379,7 @@ fn item_to_album(item: JellyfinItem) -> Album {
         sort_title: item.sort_name,
         genre: item.genres.into_iter().next(),
         duration_secs: None,
+        date_added: item.date_created,
         title: item.name,
     }
 }
@@ -382,17 +387,27 @@ fn item_to_album(item: JellyfinItem) -> Album {
 fn item_to_track(item: JellyfinItem) -> Track {
     let cover_art_id = cover_art_id_from_item(&item).map(CoverArtId);
     let ud = item.user_data.as_ref();
-    let mut artist_id_str = item.album_artists.into_iter().next().map(|a| a.id);
-    if artist_id_str.is_none() {
-        artist_id_str = item.album_artist_ids.into_iter().next();
-    }
+
+    // Prefer the track's performing artists (which carry "feat." credits) and
+    // fall back to the album artist.
+    let artist_id_str = item.artist_items.first().map(|a| a.id.clone())
+        .or_else(|| item.album_artists.first().map(|a| a.id.clone()))
+        .or_else(|| item.album_artist_ids.first().cloned());
+    let artist_name = if !item.artists.is_empty() {
+        Some(item.artists.join(", "))
+    } else if !item.artist_items.is_empty() {
+        Some(item.artist_items.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "))
+    } else {
+        item.album_artist
+    };
+
     Track {
         cover_art_id,
         id: TrackId(item.id),
         album_id: item.album_id.map(AlbumId),
         album_title: item.album,
         artist_id: artist_id_str.map(ArtistId),
-        artist_name: item.album_artist,
+        artist_name,
         track_number: item.index_number,
         disc_number: item.parent_index_number,
         duration_secs: item.run_time_ticks.map(ticks_to_secs),

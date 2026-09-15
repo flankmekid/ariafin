@@ -22,6 +22,8 @@ pub struct Album {
     pub duration_secs: Option<u32>,
     pub cover_art_id: Option<String>,
     pub genre: Option<String>,
+    /// When the album was added to the server (ISO-8601, sorts lexicographically).
+    pub date_added: Option<String>,
 }
 
 #[derive(Debug, Clone)]

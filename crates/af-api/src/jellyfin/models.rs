@@ -14,6 +14,8 @@ pub struct JellyfinPage<T> {
 #[serde(rename_all = "PascalCase")]
 pub struct NameIdPair {
     pub id: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 /// Generic item DTO returned by most library endpoints.
@@ -23,6 +25,9 @@ pub struct JellyfinItem {
     pub id: String,
     pub name: String,
     pub sort_name: Option<String>,
+    /// `MusicArtist`, `MusicAlbum`, `Audio`, …
+    #[serde(rename = "Type")]
+    pub item_type: Option<String>,
 
     // Artist-specific
     pub child_count: Option<u32>,
@@ -38,6 +43,7 @@ pub struct JellyfinItem {
     pub production_year: Option<u16>,
     #[serde(default)]
     pub genres: Vec<String>,
+    pub date_created: Option<String>,
 
     // Track-specific
     pub album: Option<String>,
@@ -47,6 +53,11 @@ pub struct JellyfinItem {
     pub run_time_ticks: Option<i64>,
     pub container: Option<String>,
     pub bit_rate: Option<u32>,
+    /// Performing artists of a track (may differ from the album artist).
+    #[serde(default)]
+    pub artist_items: Vec<NameIdPair>,
+    #[serde(default)]
+    pub artists: Vec<String>,
 
     // Shared
     #[serde(default)]

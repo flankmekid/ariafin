@@ -32,6 +32,7 @@ const SCHEMA: &str = "
         year        INTEGER,
         track_count INTEGER NOT NULL DEFAULT 0,
         cover_art_id TEXT,
+        date_added  TEXT,
         PRIMARY KEY (id, server_id)
     );
 
@@ -79,6 +80,7 @@ impl CacheDb {
             .context("failed to configure SQLite pragmas")?;
         conn.execute_batch(SCHEMA)
             .context("failed to apply cache schema")?;
+        migrate(&conn).context("failed to migrate cache schema")?;
 
         Ok(Self {
             conn,
@@ -135,8 +137,8 @@ impl CacheDb {
         let mut stmt = self.conn.prepare_cached(
             "INSERT OR REPLACE INTO albums
              (id, server_id, title, sort_title, artist_id, artist_name,
-              year, track_count, cover_art_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+              year, track_count, cover_art_id, date_added)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
 
         for a in albums {
@@ -150,6 +152,7 @@ impl CacheDb {
                 a.year,
                 a.track_count,
                 a.cover_art_id,
+                a.date_added,
             ])?;
         }
         Ok(())
@@ -158,7 +161,7 @@ impl CacheDb {
     pub fn load_albums(&self) -> Result<Vec<Album>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, title, sort_title, artist_id, artist_name,
-                    year, track_count, cover_art_id
+                    year, track_count, cover_art_id, date_added
              FROM albums WHERE server_id = ?1
              ORDER BY COALESCE(sort_title, title) COLLATE NOCASE",
         )?;
@@ -175,6 +178,7 @@ impl CacheDb {
                 duration_secs: None,
                 cover_art_id: row.get(7)?,
                 genre: None,
+                date_added: row.get(8)?,
             })
         })?;
 
@@ -274,6 +278,27 @@ impl CacheDb {
             |r| r.get(0),
         )?)
     }
+
+    pub fn set_track_favorite(&self, id: &TrackId, favorite: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET is_favorite = ?1 WHERE id = ?2 AND server_id = ?3",
+            params![favorite as i32, id.0, self.server_id],
+        )?;
+        Ok(())
+    }
+}
+
+/// Bring caches created by older builds up to the current schema.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_date_added = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('albums') WHERE name = 'date_added'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if !has_date_added {
+        conn.execute_batch("ALTER TABLE albums ADD COLUMN date_added TEXT;")?;
+    }
+    Ok(())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -315,7 +340,34 @@ mod tests {
             duration_secs: None,
             cover_art_id: None,
             genre: None,
+            date_added: Some("2024-05-01T12:00:00.0000000Z".to_string()),
         }
+    }
+
+    #[test]
+    fn test_migration_adds_date_added_to_old_cache() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums (id TEXT NOT NULL, server_id TEXT NOT NULL, title TEXT NOT NULL,
+             sort_title TEXT, artist_id TEXT, artist_name TEXT, year INTEGER,
+             track_count INTEGER NOT NULL DEFAULT 0, cover_art_id TEXT, PRIMARY KEY (id, server_id));",
+        ).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap(); // idempotent
+
+        let db = CacheDb { conn, server_id: "srv1".to_string() };
+        db.upsert_albums(&[sample_album("al1", "Album One", None)]).unwrap();
+        let loaded = db.load_albums().unwrap();
+        assert_eq!(loaded[0].date_added.as_deref(), Some("2024-05-01T12:00:00.0000000Z"));
+    }
+
+    #[test]
+    fn test_set_track_favorite() {
+        let db = open_in_memory("srv1");
+        db.upsert_tracks(&[sample_track("t1", "Track One", None, None)]).unwrap();
+        db.set_track_favorite(&TrackId("t1".to_string()), true).unwrap();
+        assert!(db.load_tracks().unwrap()[0].is_favorite);
     }
 
     fn sample_track(id: &str, title: &str, album_id: Option<&str>, artist_id: Option<&str>) -> Track {

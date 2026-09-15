@@ -28,7 +28,12 @@ pub enum BgEvent {
     TracksLoaded(Vec<Track>),
 
     // --- Lyrics ---
-    LyricsLoaded(Option<crate::types::LyricsData>),
+    /// Tagged with the track they belong to, so late results for a skipped
+    /// track can be ignored.
+    LyricsLoaded {
+        track_id: TrackId,
+        lyrics:   Option<crate::types::LyricsData>,
+    },
 
     // --- Playlists ---
     PlaylistsLoaded(Vec<Playlist>),
@@ -47,6 +52,20 @@ pub enum BgEvent {
         tracks:  Vec<Track>,
     },
 
+    // --- Favourites ---
+    /// The server rejected a favourite change; `favorite` is the value to restore.
+    FavoriteFailed {
+        track_id: TrackId,
+        favorite: bool,
+    },
+
+    // --- Cover art ---
+    /// `bytes` is `None` when the item has no image. `path` is the on-disk copy.
+    CoverArtLoaded {
+        item_id: String,
+        bytes:   Option<Vec<u8>>,
+        path:    Option<std::path::PathBuf>,
+    },
 }
 
 /// Commands sent from the TUI to background tasks.
@@ -108,26 +127,50 @@ pub enum UiCommand {
         token:    String,
         user_id:  String,
     },
+    SetFavorite {
+        server_name: String,
+        track_id:    TrackId,
+        favorite:    bool,
+        base_url:    String,
+        token:       String,
+        user_id:     String,
+    },
+    FetchCoverArt {
+        item_id:  String,
+        base_url: String,
+        token:    String,
+    },
 }
 
-/// Playback commands sent from the TUI to the audio engine (Phase 3+).
+/// Playback commands sent from the TUI to the audio engine.
 #[derive(Debug, Clone)]
 pub enum PlaybackCommand {
-    Play { track_id: TrackId, stream_url: String },
+    /// Replace everything and play `track_id`, starting `start_at` into the track.
+    Play { track_id: TrackId, stream_url: String, start_at: Duration },
+    /// Buffer the track that follows so the engine can switch without a gap.
+    Preload { track_id: TrackId, stream_url: String },
+    ClearPreload,
     Pause,
     Resume,
     Stop,
     Seek(Duration),
     SetVolume(u8),
-    Next,
-    Previous,
+    /// Overlap the end of a track with the preloaded next one by this much.
+    /// Without a preload the track simply ends; with one and a zero crossfade
+    /// the switch is gapless.
+    SetCrossfade(Duration),
 }
 
-/// Events from the audio engine to the TUI (Phase 3+).
+/// Events from the audio engine to the TUI.
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
     PositionChanged { position: Duration, duration: Duration },
     StateChanged { is_playing: bool },
-    TrackChanged(Option<TrackId>),
+    /// The track from the last `Play` produced its first audio.
+    Started(TrackId),
+    /// The engine moved on to the preloaded track by itself.
+    Advanced(TrackId),
+    /// The current track finished and nothing was preloaded.
+    Ended,
     Error(String),
 }
